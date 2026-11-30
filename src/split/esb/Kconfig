@@ -151,7 +151,55 @@ config ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX
     int "Max key position to track and heal lost packet from peripherals"
     default 36
     help
-        Central shield config, equals to number of keys in keymaps
+        Central shield config, equals to number of keys in keymaps.
+        With ZMK_SPLIT_ESB_KEY_STATE_SYNC it is also used by the peripherals:
+        key positions below this value are sent as key state (bitmap), and
+        its size is this value rounded up to whole bytes.
+
+config ZMK_SPLIT_ESB_KEY_STATE_SYNC
+    bool "Send key changes as sequence numbered key state (self-healing)"
+    default y
+    help
+        Peripherals send every key change as their complete key state (a
+        bitmap of the held key positions) with a sequence number, instead of
+        a bare press/release event. The central drops duplicated and stale
+        packets by sequence number and reconciles its view with the bitmap,
+        so a lost, duplicated or reordered packet can no longer leave a key
+        stuck or produce an extra key press: the next packet repairs it.
+        Changes the on-air format: must be identical on the central and all
+        peripherals (flash all of them).
+
+if ZMK_SPLIT_ESB_KEY_STATE_SYNC
+
+config ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS
+    int "Interval (ms) of key state resync packets from a peripheral"
+    default 100
+    help
+        Peripheral config. While any key is held, and for
+        ZMK_SPLIT_ESB_KEY_STATE_RESYNC_IDLE_COUNT more times after the last
+        key was released, the peripheral repeats its key state at this
+        interval. This bounds how long a key can stay stuck on the central
+        when the packet of the last release was lost. Nothing is sent while
+        the keyboard is not being typed on. 0 disables resync packets (then
+        also set ZMK_SPLIT_ESB_KEY_STATE_WATCHDOG_MS=0 on the central).
+
+config ZMK_SPLIT_ESB_KEY_STATE_RESYNC_IDLE_COUNT
+    int "Number of key state resync packets after the last key is released"
+    default 2
+
+config ZMK_SPLIT_ESB_KEY_STATE_WATCHDOG_MS
+    int "Release keys of a peripheral that went silent for this long (ms)"
+    default 1000
+    help
+        Central config, last resort. A peripheral holding keys sends its key
+        state every ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS, so if the central
+        believes a peripheral holds keys but has not received any key state
+        from it for this long (out of range, battery died, reset), it
+        releases them. If the peripheral shows up again with the keys still
+        held, they are pressed again. Must be several times
+        ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS. 0 disables the watchdog.
+
+endif # ZMK_SPLIT_ESB_KEY_STATE_SYNC
 
 config ZMK_SPLIT_ESB_USE_TIMESLOT
     bool "Use MPSL timeslot to schedule radio"

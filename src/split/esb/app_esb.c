@@ -62,7 +62,7 @@ static uint8_t esb_rf_ch[CONFIG_ZMK_SPLIT_ESB_RF_CH_HOP_CH_COUNT] = {
 static uint8_t esb_rf_ch_idx;
 
 uint8_t esb_rf_ch_hop() {
-    esb_rf_ch_idx = ++esb_rf_ch_idx % ARRAY_SIZE(esb_rf_ch);
+    esb_rf_ch_idx = (esb_rf_ch_idx + 1) % ARRAY_SIZE(esb_rf_ch);
     LOG_DBG("rf ch: %d", esb_rf_ch[esb_rf_ch_idx]);
     esb_set_rf_channel(esb_rf_ch[esb_rf_ch_idx]);
     return esb_rf_ch[esb_rf_ch_idx];
@@ -140,11 +140,6 @@ static void remove_retry_entry_by_msg_id(uint16_t msg_id) {
     }
 }
 
-static uint8_t get_retry_left_by_msg_id(uint16_t msg_id) {
-    int idx = find_retry_by_msg_id(msg_id);
-    return (idx >= 0) ? m_retry_table[idx].left : 0;
-}
-
 static uint8_t decrement_retry_by_msg_id(uint16_t msg_id) {
     int idx = find_retry_by_msg_id(msg_id);
     if (idx >= 0 && m_retry_table[idx].left > 0) {
@@ -153,22 +148,31 @@ static uint8_t decrement_retry_by_msg_id(uint16_t msg_id) {
     return (idx >= 0) ? m_retry_table[idx].left : 0;
 }
 
-static bool get_retry_payload_by_msg_id(uint16_t msg_id, struct esb_payload *payload) {
-    int idx = find_retry_by_msg_id(msg_id);
-    if (idx >= 0 && m_retry_table[idx].max > 0 && payload) {
-        struct retry_entry *entry = &m_retry_table[idx];
-        memcpy(payload->data, entry->payload.data, entry->payload.length);
-        payload->length = entry->payload.length;
-        payload->pipe = entry->payload.pipe;
-        payload->noack = entry->payload.noack;
-        return true;
-    }
-    return false;
-}
+// One queued TX packet. The msg_id travels with the payload so that the retry
+// bookkeeping is always applied to the packet that is really on air.
+// (It used to be tracked in a single global that was overwritten by every
+// newly *queued* message, so a TX result was attributed to the wrong message
+// as soon as two messages were pending: the failed one was silently dropped
+// and the newer one was sent twice.)
+struct tx_item {
+    uint16_t msg_id;
+    struct esb_payload payload;
+};
 
 // Define a buffer of payloads to store TX payloads in between timeslots
-K_MSGQ_DEFINE(m_msgq_tx_payloads, sizeof(struct esb_payload), 
+K_MSGQ_DEFINE(m_msgq_tx_payloads, sizeof(struct tx_item),
               CONFIG_ZMK_SPLIT_ESB_PROTO_MSGQ_ITEMS, 4);
+
+// PTX only: the packet on air stays at the head of the msgq until it is ACKed
+// or given up on, so a retried packet can never be overtaken by a newer one
+// (a key press must not arrive after its own release).
+// m_current_tx_msg_id != 0 <=> the head of the msgq has been handed to ESB.
+static void ptx_drop_msgq_head(void) {
+    struct tx_item item;
+    if (m_current_tx_msg_id) {
+        k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+    }
+}
 
 static app_esb_mode_t m_mode;
 static bool m_active = false;
@@ -182,6 +186,9 @@ static void event_handler(struct esb_evt const *event) {
         case ESB_EVENT_TX_SUCCESS:
             // LOG_DBG("TX SUCCESS, tx_attempts: %d", event->tx_attempts);
             // Clear retry entry for the message that succeeded
+            if (m_mode == APP_ESB_MODE_PTX) {
+                ptx_drop_msgq_head();
+            }
             remove_retry_entry_by_msg_id(m_current_tx_msg_id);
             m_current_tx_msg_id = 0;
             // Forward an event to the application
@@ -195,28 +202,18 @@ static void event_handler(struct esb_evt const *event) {
             uint8_t retry_left = decrement_retry_by_msg_id(m_current_tx_msg_id);
             LOG_WRN("Retry left for msg %d: %d", m_current_tx_msg_id, retry_left);
 
-            // Re-insert failed payload into msgq for retry in next cycle
+            // While retries are left the failed payload simply stays at the head
+            // of the msgq and is sent again by pull_packet_from_tx_msgq() below,
+            // ahead of everything that was queued after it.
             bool dispose_msg = !retry_left;
-            if (retry_left > 0) {
-                struct esb_payload retry_payload;
-                if (get_retry_payload_by_msg_id(m_current_tx_msg_id, &retry_payload)) {
-                    int requeue_ret = k_msgq_put(&m_msgq_tx_payloads, &retry_payload, K_NO_WAIT);
-                    if (requeue_ret == -ENOMSG) {
-                        LOG_DBG("Msgq full, cannot re-queue payload from retry table");
-                        dispose_msg = true;
-                    }
-                } else {
-                    // This should not be called.
-                    LOG_ERR("Failed to get payload form retry table for retry");
-                    dispose_msg = true;
-                }
-            }
             if (dispose_msg) {
-                // Clear retry entry for the message that should give up retry
+                // Give up: drop it from the msgq and clear its retry entry
+                LOG_WRN("Giving up on msg %d", m_current_tx_msg_id);
+                ptx_drop_msgq_head();
                 remove_retry_entry_by_msg_id(m_current_tx_msg_id);
-                m_current_tx_msg_id = 0;
-                LOG_DBG("Disposed payload form retry table after too much fail");
             }
+            // Nothing is on air any more
+            m_current_tx_msg_id = 0;
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_RF_CH_HOP)
             esb_rf_ch_hop();
@@ -344,15 +341,15 @@ static int esb_initialize(app_esb_mode_t mode) {
 static int pull_packet_from_tx_msgq(void) {
     int ret = 0;
     int esb_ret;
-    struct esb_payload tx_payload;
+    struct tx_item item;
     static uint8_t que_was_fulled = 0;
 
     if (!esb_is_idle() && m_mode == APP_ESB_MODE_PTX) {
         return -EBUSY;
     }
 
-    if (k_msgq_peek(&m_msgq_tx_payloads, &tx_payload) == 0) {
-        ret = esb_write_payload(&tx_payload);
+    if (k_msgq_peek(&m_msgq_tx_payloads, &item) == 0) {
+        ret = esb_write_payload(&item.payload);
 
         if (ret == -ENOMEM) {
             // LOG_WRN("esb_tx_fifo: queue full %d", que_was_fulled);
@@ -361,35 +358,38 @@ static int pull_packet_from_tx_msgq(void) {
             esb_flush_tx();
             if (que_was_fulled >= ESB_TX_FIFO_REQUE_MAX) {
                 // dequeue FIFO msg
-                k_msgq_get(&m_msgq_tx_payloads, &tx_payload, K_NO_WAIT);
+                k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+                remove_retry_entry_by_msg_id(item.msg_id);
             }
 
         } else if (ret == -EMSGSIZE) {
             LOG_WRN("esb_tx_fifo: tx_payload size too large (%d) > CONFIG_ESB_MAX_PAYLOAD_LENGTH (%d)",
-                    tx_payload.length, CONFIG_ESB_MAX_PAYLOAD_LENGTH);
+                    item.payload.length, CONFIG_ESB_MAX_PAYLOAD_LENGTH);
             // dequeue FIFO msg
-            k_msgq_get(&m_msgq_tx_payloads, &tx_payload, K_NO_WAIT);
-            remove_retry_entry_by_msg_id(m_current_tx_msg_id);
-            m_current_tx_msg_id = 0;
+            k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+            remove_retry_entry_by_msg_id(item.msg_id);
 
         } else if (ret) {
             LOG_WRN("esb_write_payload failed (%d)", ret);
-            // Check if we should retry before removing
-            uint8_t retry_left = get_retry_left_by_msg_id(m_current_tx_msg_id);
-            if (retry_left > 0) {
-                // Dequeue from msgq, payload already cached in retry table
-                k_msgq_get(&m_msgq_tx_payloads, &tx_payload, K_NO_WAIT);
-                LOG_WRN("Payload dequeued, retry_left=%d", retry_left);
-                // Don't write to ESB, will retry via event_handler in next cycle
-            } else {
-                // dequeue FIFO msg
-                k_msgq_get(&m_msgq_tx_payloads, &tx_payload, K_NO_WAIT);
-            }
+            // Nothing was handed to ESB, so no TX event will ever come for this
+            // payload: dequeue FIFO msg and forget its retry entry.
+            k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+            remove_retry_entry_by_msg_id(item.msg_id);
 
         } else {
-            // LOG_DBG("Payload len: %d", tx_payload.length);
+            // LOG_DBG("Payload len: %d", item.payload.length);
             if (m_mode == APP_ESB_MODE_PTX) {
+                // Bind the TX result to this very packet *before* it goes on
+                // air. It is left at the head of the msgq until the TX result
+                // is known (see ptx_drop_msgq_head()).
+                m_current_tx_msg_id = item.msg_id;
                 esb_ret = esb_start_tx();
+                if (esb_ret < 0) {
+                    // Not on air. The payload is still in the msgq (and in the
+                    // ESB TX FIFO, which the -ENOMEM branch above flushes), so
+                    // it is written again on the next pull.
+                    m_current_tx_msg_id = 0;
+                }
                 if (esb_ret == -EBUSY) {
                     LOG_DBG("ESB busy, will retry on next event");
                     return -EBUSY;
@@ -400,8 +400,11 @@ static int pull_packet_from_tx_msgq(void) {
                     LOG_ERR("esb_start_tx failed (%d)", esb_ret);
                     return esb_ret;
                 }
+            } else {
+                // PRX: the payload is now owned by ESB as an ACK payload
+                m_current_tx_msg_id = item.msg_id;
+                k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
             }
-            k_msgq_get(&m_msgq_tx_payloads, &tx_payload, K_NO_WAIT);
             // LOG_INF("TX evt_msg_id: %d", m_current_tx_msg_id);
             que_was_fulled = 0;
         }
@@ -462,28 +465,35 @@ int zmk_split_esb_set_enable(bool enabled) {
 
 int zmk_split_esb_send(app_esb_data_t *tx_packet) {
     int ret = 0;
-    struct esb_payload tx_payload;
-    tx_payload.pipe = tx_packet->pipe;
+    struct tx_item item;
+    item.msg_id = tx_packet->msg_id;
+    item.payload.pipe = tx_packet->pipe;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_PROTO_TX_ACK)
-    tx_payload.noack = false;
+    item.payload.noack = false;
 #else
-    tx_payload.noack = true;
+    item.payload.noack = true;
 #endif
-    memcpy(tx_payload.data, tx_packet->data, tx_packet->len);
-    tx_payload.length = tx_packet->len;
-    if (!tx_payload.length) {
+    if (tx_packet->len > sizeof(item.payload.data)) {
+        LOG_WRN("bypass queuing oversized payload (%d)", tx_packet->len);
+        return -EMSGSIZE;
+    }
+    memcpy(item.payload.data, tx_packet->data, tx_packet->len);
+    item.payload.length = tx_packet->len;
+    if (!item.payload.length) {
         LOG_WRN("bypass queuing null payload");
         return 0;
     }
-    ret = k_msgq_put(&m_msgq_tx_payloads, &tx_payload, K_NO_WAIT);
+    // Register the retry budget before the packet becomes visible to the ESB
+    // event handler (which runs in interrupt context and may send it at once).
+    // The payload itself is not cached here any more: it stays in the msgq
+    // until it is ACKed or given up on.
+    add_retry_entry(tx_packet->msg_id, tx_packet->max_retry, NULL);
+    ret = k_msgq_put(&m_msgq_tx_payloads, &item, K_NO_WAIT);
 
     if (ret == 0) {
-        int idx = add_retry_entry(tx_packet->msg_id, tx_packet->max_retry, &tx_payload);
-        if (idx >= 0) {
-            m_current_tx_msg_id = tx_packet->msg_id;
-        }
         m_msgq_full_last_time = 0;
     } else if (ret == -ENOMSG) {
+        remove_retry_entry_by_msg_id(tx_packet->msg_id);
         uint32_t now = k_uptime_get_32();
         if (!m_msgq_full_last_time) {
             m_msgq_full_last_time = now;

@@ -45,6 +45,58 @@ struct esb_msg_postfix {
 } __packed;
 #endif
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+/*
+ * Key state message (peripheral -> central), private to this transport.
+ *
+ * Instead of an edge ("position N went down/up", which leaves a key stuck on
+ * the central for good if a single packet is lost, duplicated or reordered),
+ * key changes are sent as a level: the complete bitmap of the keys the
+ * peripheral currently holds, plus a sequence number.
+ *  - seq:    incremented per message (app level retries of the same message
+ *            keep it), so the central can drop duplicates and stale packets.
+ *  - bitmap: bit N set <=> key position N is held on this peripheral. The
+ *            central diffs it against what it believes is held and raises the
+ *            missing press/release events, so any later message repairs
+ *            whatever an earlier lost one left behind.
+ *  - position/pressed: the key change that triggered the message, or
+ *            ZMK_SPLIT_ESB_KEY_STATE_NO_POSITION for a periodic resync.
+ *
+ * `type` sits at the same offset as esb_event_payload.event.type and uses a
+ * value outside of enum zmk_split_transport_peripheral_event_type (small
+ * enough to fit even a 1 byte enum) to tell the two envelopes apart.
+ */
+#define ZMK_SPLIT_ESB_EVENT_TYPE_KEY_STATE 0x7F
+#define ZMK_SPLIT_ESB_KEY_STATE_NO_POSITION 0xFF
+#define ZMK_SPLIT_ESB_KEY_STATE_BITMAP_LEN ((CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX + 7) / 8)
+
+struct esb_key_state_payload {
+    uint8_t source;
+    enum zmk_split_transport_peripheral_event_type type;
+    uint16_t seq;
+    uint8_t position;
+    uint8_t pressed;
+    uint8_t bitmap[ZMK_SPLIT_ESB_KEY_STATE_BITMAP_LEN];
+} __packed;
+
+struct esb_key_state_envelope {
+    struct esb_msg_prefix prefix;
+    struct esb_key_state_payload payload;
+} __packed;
+
+BUILD_ASSERT(CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX > 0 &&
+                 CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX <= ZMK_SPLIT_ESB_KEY_STATE_NO_POSITION,
+             "CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX must be in 1..255");
+BUILD_ASSERT(sizeof(struct esb_key_state_envelope)
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
+                     + sizeof(uint32_t)
+#endif
+                 <= CONFIG_ESB_MAX_PAYLOAD_LENGTH,
+             "Key state bitmap does not fit one ESB payload: lower "
+             "CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX or disable "
+             "CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC");
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC) */
+
 struct esb_msg_meta {
     uint16_t msg_id;
     uint8_t max_retry;

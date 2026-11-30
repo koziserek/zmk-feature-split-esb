@@ -15,55 +15,67 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_SPLIT_ESB_LOG_LEVEL);
 
 void zmk_split_esb_tx(struct zmk_split_esb_state *state) {
-    size_t tx_buf_len = ring_buf_size_get(state->tx_buf);
-    // LOG_DBG("tx_buf_len %u, CONFIG_ESB_MAX_PAYLOAD_LENGTH %u", 
-    //         tx_buf_len, CONFIG_ESB_MAX_PAYLOAD_LENGTH);
-    if (!tx_buf_len || tx_buf_len > CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
-        return;
-    }
-    // Need at least prefix + postfix + meta
-    if (tx_buf_len < (sizeof(struct esb_msg_prefix) 
+    // What follows the envelope of every message in the TX ring buffer
+    const size_t trailer_len = sizeof(struct esb_msg_meta)
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
-    + sizeof(struct esb_msg_postfix) 
+                               + sizeof(struct esb_msg_postfix)
 #endif
-    + sizeof(struct esb_msg_meta)
-    )) {
-        return;
-    }
-    // LOG_DBG("tx_buf_len: %d", tx_buf_len);
+        ;
 
-    uint8_t buf[CONFIG_ESB_MAX_PAYLOAD_LENGTH];
-    size_t claim_len = 0;
-    while (claim_len < tx_buf_len) {
-        uint8_t *b;
-        uint32_t buf_len = ring_buf_get_claim(state->tx_buf, &b, tx_buf_len - claim_len);
-        if (buf_len <= 0) {
-            break;
+    // Hand over exactly one framed message (prefix + payload [+ crc] + meta)
+    // per ESB payload. This used to take *everything* in the ring buffer as
+    // one message, which glued messages together (with the meta of the first
+    // one in the middle, so the central dropped the rest) or cut them short
+    // whenever this ran between the writes of a message. It is called from
+    // threads and from the ESB event interrupt, hence the irq_lock around the
+    // ring buffer access.
+    while (true) {
+        uint8_t buf[CONFIG_ESB_MAX_PAYLOAD_LENGTH + sizeof(struct esb_msg_meta)];
+        struct esb_msg_prefix prefix;
+
+        unsigned int key = irq_lock();
+
+        if (ring_buf_size_get(state->tx_buf) < sizeof(prefix) + trailer_len) {
+            // Empty, or a message is still being written (its writer calls us)
+            irq_unlock(key);
+            return;
         }
-        memcpy(&buf[claim_len], b, buf_len);
-        claim_len += buf_len;
+
+        ring_buf_peek(state->tx_buf, (uint8_t *)&prefix, sizeof(prefix));
+        size_t msg_len = sizeof(prefix) + prefix.payload_size + trailer_len;
+
+        if (memcmp(&prefix.magic_prefix, &ZMK_SPLIT_ESB_ENVELOPE_MAGIC_PREFIX,
+                   sizeof(prefix.magic_prefix)) != 0 ||
+            msg_len > sizeof(buf)) {
+            ring_buf_reset(state->tx_buf);
+            irq_unlock(key);
+            LOG_WRN("TX buffer out of sync, resetting");
+            return;
+        }
+
+        if (ring_buf_size_get(state->tx_buf) < msg_len) {
+            // Message is still being written (its writer calls us when done)
+            irq_unlock(key);
+            return;
+        }
+
+        ring_buf_get(state->tx_buf, buf, msg_len);
+
+        irq_unlock(key);
+
+        size_t meta_offset = msg_len - sizeof(struct esb_msg_meta);
+        struct esb_msg_meta meta;
+        memcpy(&meta, &buf[meta_offset], sizeof(meta));
+
+        app_esb_data_t tx_data = {
+            .pipe = state->tx_pipe,
+            .data = buf,
+            .len = meta_offset,
+            .msg_id = meta.msg_id,
+            .max_retry = meta.max_retry
+        };
+        zmk_split_esb_send(&tx_data); // callback > zmk_split_esb_cb()
     }
-    if (claim_len <= 0) {
-        return;
-    }
-    // LOG_DBG("tx_buf_len: %d, claim_len: %d", tx_buf_len, claim_len);
-    // LOG_HEXDUMP_DBG(buf, claim_len, "buf");
-
-    size_t meta_offset = claim_len - sizeof(struct esb_msg_meta);
-    struct esb_msg_meta meta;
-    memcpy(&meta, &buf[meta_offset], sizeof(meta));
-
-    app_esb_data_t tx_data = {
-        .pipe = state->tx_pipe,
-        .data = buf,
-        .len = meta_offset,
-        .msg_id = meta.msg_id,
-        .max_retry = meta.max_retry
-    };
-    zmk_split_esb_send(&tx_data); // callback > zmk_split_esb_cb()
-
-    // LOG_DBG("ESB TX Buf finish %d", claim_len);
-    ring_buf_get_finish(state->tx_buf, claim_len);
 }
 
 static K_SEM_DEFINE(esb_cb_sem, 1, 1);

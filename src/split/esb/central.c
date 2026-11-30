@@ -213,19 +213,203 @@ SYS_INIT(zmk_split_esb_central_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY_DE
 
 extern const struct zmk_split_transport_central *active_transport;
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+
+// A packet whose seq is not newer than the last applied one (it is at most
+// this far behind) is a duplicate or a stale retry and is dropped ...
+#define KEY_STATE_SEQ_WINDOW 64
+// ... unless the last applied packet is older than this, in which case the
+// peripheral has most likely been reset and started counting anew. Must be
+// longer than a peripheral keeps retrying one packet (a few hundred ms).
+#define KEY_STATE_STALE_MS 1000
+
+// What the central believes each peripheral is holding. Peripherals are told
+// apart the same way their ESB pipes are assigned (id modulo pipe count).
+struct key_state_peer {
+    bool seen;
+    uint8_t source;
+    uint16_t seq;
+    int64_t last_rx;      // any key state packet (liveness, for the watchdog)
+    int64_t last_applied; // last packet that passed the seq check
+    uint8_t held[ZMK_SPLIT_ESB_KEY_STATE_BITMAP_LEN];
+};
+
+static struct key_state_peer key_state_peers[CONFIG_ESB_PIPE_COUNT];
+
+static void key_state_raise(struct key_state_peer *peer, uint8_t position, bool pressed) {
+    struct zmk_split_transport_peripheral_event ev = {
+        .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
+        .data = {.key_position_event = {
+                     .position = position,
+                     .pressed = pressed,
+                 }}};
+
+    WRITE_BIT(peer->held[position / 8], position % 8, pressed);
+    zmk_split_transport_central_peripheral_event_handler(&esb_central, peer->source, ev);
+}
+
+static bool key_state_any_held(const struct key_state_peer *peer) {
+    for (int i = 0; i < ARRAY_SIZE(peer->held); i++) {
+        if (peer->held[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#if CONFIG_ZMK_SPLIT_ESB_KEY_STATE_WATCHDOG_MS > 0
+
+static void key_state_watchdog_work_cb(struct k_work *work);
+
+static K_WORK_DELAYABLE_DEFINE(key_state_watchdog_work, key_state_watchdog_work_cb);
+
+// Last resort: a peripheral that holds keys repeats its key state every
+// CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS. If it has gone silent instead
+// (out of range, flat battery, reset) nothing would ever release its keys.
+// Runs on the system workqueue, like process_rx_work_cb().
+static void key_state_watchdog_work_cb(struct k_work *work) {
+    int64_t now = k_uptime_get();
+    int64_t next = -1;
+
+    for (int i = 0; i < ARRAY_SIZE(key_state_peers); i++) {
+        struct key_state_peer *peer = &key_state_peers[i];
+        if (!key_state_any_held(peer)) {
+            continue;
+        }
+
+        int64_t left = peer->last_rx + CONFIG_ZMK_SPLIT_ESB_KEY_STATE_WATCHDOG_MS - now;
+        if (left > 0) {
+            next = (next < 0 || left < next) ? left : next;
+            continue;
+        }
+
+        LOG_WRN("peripheral %d silent for %d ms, releasing its held keys", peer->source,
+                CONFIG_ZMK_SPLIT_ESB_KEY_STATE_WATCHDOG_MS);
+        for (int pos = 0; pos < ARRAY_SIZE(peer->held) * 8; pos++) {
+            if (peer->held[pos / 8] & BIT(pos % 8)) {
+                key_state_raise(peer, pos, false);
+            }
+        }
+    }
+
+    if (next >= 0) {
+        k_work_schedule(&key_state_watchdog_work, K_MSEC(next));
+    }
+}
+
+#endif /* CONFIG_ZMK_SPLIT_ESB_KEY_STATE_WATCHDOG_MS > 0 */
+
+// Apply a key state message of a peripheral: see struct esb_key_state_payload.
+static void key_state_handle(const struct esb_key_state_envelope *env) {
+    const struct esb_key_state_payload *ks = &env->payload;
+    const size_t header_len = offsetof(struct esb_key_state_payload, bitmap);
+
+    if (env->prefix.payload_size < header_len) {
+        LOG_WRN("key state message too short (%d)", env->prefix.payload_size);
+        return;
+    }
+
+    // Tolerate a peripheral built with another bitmap size
+    size_t bitmap_len = MIN(env->prefix.payload_size - header_len, sizeof(ks->bitmap));
+    struct key_state_peer *peer = &key_state_peers[ks->source % CONFIG_ESB_PIPE_COUNT];
+    uint16_t seq = ks->seq;
+    int64_t now = k_uptime_get();
+
+    peer->last_rx = now;
+
+    // 1. Idempotence. The peripheral sends a packet again (same seq) if it
+    //    did not get our ACK, even though the packet itself did arrive.
+    if (peer->seen && (uint16_t)(peer->seq - seq) < KEY_STATE_SEQ_WINDOW &&
+        now - peer->last_applied < KEY_STATE_STALE_MS) {
+        LOG_DBG("key state seq %d of peripheral %d dropped (already at %d)", seq, ks->source,
+                peer->seq);
+        return;
+    }
+
+    if (peer->seen && (uint16_t)(seq - peer->seq) > 1 &&
+        (uint16_t)(seq - peer->seq) < KEY_STATE_SEQ_WINDOW) {
+        LOG_WRN("lost %d key state packet(s) of peripheral %d", (uint16_t)(seq - peer->seq) - 1,
+                ks->source);
+    }
+
+    peer->seen = true;
+    peer->source = ks->source;
+    peer->seq = seq;
+    peer->last_applied = now;
+
+    // 2. A press of a key that we still hold: the packets of its release (and
+    //    of whatever else happened in between) were lost. Release it first.
+    if (ks->pressed && ks->position < bitmap_len * 8 &&
+        (peer->held[ks->position / 8] & BIT(ks->position % 8))) {
+        LOG_WRN("re-press of %d, healing lost release", ks->position);
+        key_state_raise(peer, ks->position, false);
+        k_sleep(K_MSEC(1));
+    }
+
+    // 3. Reconcile with the peripheral's key state: releases first, then
+    //    presses. When no packet was lost this is exactly the one key change
+    //    that triggered the message (or nothing at all for a resync).
+    for (int pos = 0; pos < bitmap_len * 8; pos++) {
+        if ((peer->held[pos / 8] & BIT(pos % 8)) && !(ks->bitmap[pos / 8] & BIT(pos % 8))) {
+            if (pos != ks->position) {
+                LOG_WRN("healing lost release of %d", pos);
+            }
+            key_state_raise(peer, pos, false);
+        }
+    }
+    for (int pos = 0; pos < bitmap_len * 8; pos++) {
+        if (!(peer->held[pos / 8] & BIT(pos % 8)) && (ks->bitmap[pos / 8] & BIT(pos % 8))) {
+            if (pos != ks->position) {
+                LOG_WRN("healing lost press of %d", pos);
+            }
+            key_state_raise(peer, pos, true);
+        }
+    }
+
+#if CONFIG_ZMK_SPLIT_ESB_KEY_STATE_WATCHDOG_MS > 0
+    if (key_state_any_held(peer)) {
+        // No-op if already pending: the handler works off peer->last_rx
+        k_work_schedule(&key_state_watchdog_work,
+                        K_MSEC(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_WATCHDOG_MS));
+    }
+#endif
+}
+
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC) */
+
+// Any message a peripheral may send
+union esb_rx_item {
+    struct esb_event_envelope env;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+    struct esb_key_state_envelope key_state_env;
+#endif
+};
+
 static void process_rx_work_cb(struct k_work *work) {
     for (int pipe = 0; pipe < CONFIG_ESB_PIPE_COUNT; pipe++) {
         struct ring_buf *rx_buf = &state.rx_bufs[pipe];
         while (ring_buf_size_get(rx_buf) > ESB_MSG_EXTRA_SIZE) {
-            struct esb_event_envelope env;
-            int item_err = zmk_split_esb_get_item(rx_buf, (uint8_t *)&env, 
-                                                  sizeof(struct esb_event_envelope));
+            union esb_rx_item item;
+            int item_err = zmk_split_esb_get_item(rx_buf, (uint8_t *)&item, sizeof(item));
             switch (item_err) {
             case 0:
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+                if (item.env.payload.event.type ==
+                    (enum zmk_split_transport_peripheral_event_type)
+                        ZMK_SPLIT_ESB_EVENT_TYPE_KEY_STATE) {
+                    if (&esb_central == active_transport) {
+                        key_state_handle(&item.key_state_env);
+                    }
+                    break;
+                }
+#endif
+                // Plain key position events: only sent by peripherals without
+                // CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC, or for key positions
+                // that do not fit the key state bitmap.
                 if (&esb_central == active_transport) {
 
                     static uint8_t key_pos_states[(CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX + 8) / 8];
-                    struct zmk_split_transport_peripheral_event ev = env.payload.event;
+                    struct zmk_split_transport_peripheral_event ev = item.env.payload.event;
 
                     if (ev.type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT) {
 
@@ -237,7 +421,7 @@ static void process_rx_work_cb(struct k_work *work) {
                                 if ((key_pos_states[position / 8] >> (position % 8)) & 1) {
                                     LOG_WRN("re-pressing detected, inject release event");
                                     struct zmk_position_state_changed state_ev = {
-                                        .source = env.payload.source,
+                                        .source = item.env.payload.source,
                                         .position = position,
                                         .state = !pressed,
                                         .timestamp = k_uptime_get()
@@ -262,7 +446,7 @@ static void process_rx_work_cb(struct k_work *work) {
                 }
 
                 zmk_split_transport_central_peripheral_event_handler(
-                    &esb_central, env.payload.source, env.payload.event);
+                    &esb_central, item.env.payload.source, item.env.payload.event);
                 break;
             case -EAGAIN:
                 break;

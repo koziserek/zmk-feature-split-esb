@@ -93,8 +93,161 @@ static uint8_t get_retry_count(const struct zmk_split_transport_peripheral_event
     }
 }
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+#define TX_ENVELOPE_MAX_SIZE                                                                       \
+    MAX(sizeof(struct esb_event_envelope), sizeof(struct esb_key_state_envelope))
+#else
+#define TX_ENVELOPE_MAX_SIZE sizeof(struct esb_event_envelope)
+#endif
+
+// Frame an envelope (envelope [+ crc] + meta) and queue it for TX.
+static int queue_envelope(const uint8_t *env, size_t env_len, uint8_t max_retry) {
+    static uint16_t evt_msg_id = 0;
+
+    uint8_t msg[TX_ENVELOPE_MAX_SIZE + ESB_MSG_EXTRA_SIZE];
+    size_t msg_len = 0;
+
+    memcpy(msg, env, env_len);
+    msg_len += env_len;
+    // LOG_HEXDUMP_DBG(env, env_len, "ota payload");
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
+    struct esb_msg_postfix postfix = {.crc = crc32_ieee(env, env_len)};
+    memcpy(&msg[msg_len], &postfix, sizeof(postfix));
+    msg_len += sizeof(postfix);
+#endif
+
+    // The message is put into the ring buffer in one piece and with interrupts
+    // locked: zmk_split_esb_tx() also runs from the ESB event interrupt and
+    // must never find half a message (it used to, and then sent a truncated
+    // packet and left the rest behind to corrupt the following message).
+    unsigned int key = irq_lock();
+
+    if (ring_buf_space_get(&tx_buf) < msg_len + sizeof(struct esb_msg_meta)) {
+        ring_buf_reset(&tx_buf);
+        irq_unlock(key);
+        LOG_WRN("No room to send event to the central, TX buffer reset");
+        return -ENOSPC;
+    }
+
+    if (++evt_msg_id >= UINT16_MAX - 1000) {
+        evt_msg_id = 1;
+    }
+    // LOG_INF("evt_msg_id: %d", evt_msg_id);
+
+    struct esb_msg_meta meta = {.msg_id = evt_msg_id, .max_retry = max_retry};
+    memcpy(&msg[msg_len], &meta, sizeof(meta));
+    msg_len += sizeof(meta);
+
+    size_t put = ring_buf_put(&tx_buf, msg, msg_len);
+
+    irq_unlock(key);
+
+    if (put != msg_len) {
+        LOG_WRN("Failed to put the whole message (%d vs %d)", put, msg_len);
+    }
+
+    begin_tx();
+
+    return 0;
+}
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+
+// Key positions currently held on this peripheral (bit N <=> position N)
+static uint8_t key_state_bitmap[ZMK_SPLIT_ESB_KEY_STATE_BITMAP_LEN];
+static uint16_t key_state_seq;
+static bool key_state_seq_valid;
+
+// Apply a key change (if any) to the bitmap and send the complete key state.
+// See struct esb_key_state_payload in common.h.
+static int send_key_state(uint8_t position, uint8_t pressed, uint8_t max_retry) {
+    struct esb_key_state_envelope env = {
+        .prefix = {
+            .magic_prefix = ZMK_SPLIT_ESB_ENVELOPE_MAGIC_PREFIX,
+            .payload_size = sizeof(struct esb_key_state_payload),
+        },
+        .payload = {
+            .source = peripheral_id,
+            .type = (enum zmk_split_transport_peripheral_event_type)
+                        ZMK_SPLIT_ESB_EVENT_TYPE_KEY_STATE,
+            .position = position,
+            .pressed = pressed,
+        }};
+
+    // Bitmap update, sequence number and snapshot must be consistent: a
+    // message with a higher seq always carries the newer key state.
+    unsigned int key = irq_lock();
+
+    if (!key_state_seq_valid) {
+        // Start at an arbitrary value, so that after a reset of this
+        // peripheral the central does not take the new numbers for old ones.
+        key_state_seq = (uint16_t)k_cycle_get_32();
+        key_state_seq_valid = true;
+    }
+
+    if (position < CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX) {
+        WRITE_BIT(key_state_bitmap[position / 8], position % 8, pressed);
+    }
+
+    env.payload.seq = ++key_state_seq;
+    memcpy(env.payload.bitmap, key_state_bitmap, sizeof(env.payload.bitmap));
+
+    irq_unlock(key);
+
+    LOG_DBG("key state seq %d pos %d pressed %d", env.payload.seq, position, pressed);
+
+    return queue_envelope((const uint8_t *)&env, sizeof(env), max_retry);
+}
+
+#if CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS > 0
+
+static uint8_t key_state_idle_resyncs;
+
+static void key_state_resync_work_cb(struct k_work *work);
+
+static K_WORK_DELAYABLE_DEFINE(key_state_resync_work, key_state_resync_work_cb);
+
+// Repeat the key state while keys are held and a few more times after the
+// last one went up, so that the central recovers by itself (no further key
+// press needed) when the packet of a key change never made it.
+static void key_state_resync_work_cb(struct k_work *work) {
+    bool held = false;
+    for (int i = 0; i < ARRAY_SIZE(key_state_bitmap); i++) {
+        held = held || key_state_bitmap[i];
+    }
+
+    // No app level retries: a resync must not hold up real key changes
+    // queued behind it, and the next resync supersedes it anyway.
+    send_key_state(ZMK_SPLIT_ESB_KEY_STATE_NO_POSITION, 0, 0);
+
+    if (held || (key_state_idle_resyncs > 0 && --key_state_idle_resyncs > 0)) {
+        k_work_schedule(&key_state_resync_work, K_MSEC(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS));
+    }
+}
+
+#endif /* CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS > 0 */
+
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC) */
+
 static int
 split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_event *event) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+    // Key changes go out as key state. Positions that do not fit the bitmap
+    // fall through to the plain (not self-healing) key position event.
+    if (event->type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT &&
+        event->data.key_position_event.position < CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX) {
+        int ret = send_key_state(event->data.key_position_event.position,
+                                 event->data.key_position_event.pressed ? 1 : 0,
+                                 get_retry_count(event));
+#if CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS > 0
+        key_state_idle_resyncs = CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_IDLE_COUNT;
+        k_work_schedule(&key_state_resync_work, K_MSEC(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS));
+#endif
+        return ret;
+    }
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC) */
+
     ssize_t data_size = get_payload_data_size(event);
     if (data_size < 0) {
         LOG_WRN("Failed to determine payload data size %d", data_size);
@@ -104,14 +257,6 @@ split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_ev
     size_t payload_size = data_size
                         + sizeof(peripheral_id)
                         + sizeof(enum zmk_split_transport_peripheral_event_type);
-
-    if (ring_buf_space_get(&tx_buf) < ESB_MSG_EXTRA_SIZE + payload_size) {
-        LOG_WRN("No room to send event to the central (have %d but only space for %d/%d)",
-                ESB_MSG_EXTRA_SIZE + payload_size, ring_buf_space_get(&tx_buf),
-                ring_buf_capacity_get(&tx_buf));
-        ring_buf_reset(&tx_buf);
-        return -ENOSPC;
-    }
 
     struct esb_event_envelope env = {.prefix = {
                                         .magic_prefix = ZMK_SPLIT_ESB_ENVELOPE_MAGIC_PREFIX,
@@ -123,41 +268,8 @@ split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_ev
                                     }};
 
     size_t evt_env_len = sizeof(env.prefix) + payload_size;
-    // LOG_HEXDUMP_DBG(&env, evt_env_len, "ota payload");
 
-    size_t put = ring_buf_put(&tx_buf, (uint8_t *)&env, evt_env_len);
-    if (put != evt_env_len) {
-        LOG_WRN("Failed to put the whole message (%d vs %d)", put, evt_env_len);
-    }
-
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
-    struct esb_msg_postfix postfix = {.crc = crc32_ieee((void *)&env, evt_env_len)};
-
-    put = ring_buf_put(&tx_buf, (uint8_t *)&postfix, sizeof(postfix));
-    if (put != sizeof(postfix)) {
-        LOG_WRN("Failed to put the postfix (%d vs %d)", put, sizeof(postfix));
-    }
-    // LOG_HEXDUMP_DBG(&postfix, sizeof(postfix), "postfix");
-#endif
-
-    static uint16_t evt_msg_id = 0;
-    if (++evt_msg_id >= UINT16_MAX - 1000) {
-        evt_msg_id = 1;
-    }
-    // LOG_INF("evt_msg_id: %d", evt_msg_id);
-
-    uint8_t max_retry = get_retry_count(event);
-    struct esb_msg_meta meta = {.msg_id = evt_msg_id, .max_retry = max_retry};
-
-    put = ring_buf_put(&tx_buf, (uint8_t *)&meta, sizeof(meta));
-    if (put != sizeof(meta)) {
-        LOG_WRN("Failed to put the meta (%d vs %d)", put, sizeof(meta));
-    }
-    // LOG_HEXDUMP_DBG(&meta, sizeof(meta), "meta");
-
-    begin_tx();
-
-    return 0;
+    return queue_envelope((const uint8_t *)&env, evt_env_len, get_retry_count(event));
 }
 
 static zmk_split_transport_peripheral_status_changed_cb_t transport_status_cb;
