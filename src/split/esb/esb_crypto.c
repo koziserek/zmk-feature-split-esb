@@ -53,7 +53,7 @@ static int load_key(uint8_t key[ESB_LINK_KEY_LEN]) {
      * for CI compile checks) has no way to talk. */
     if (IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_NO_KEY_COMPILE_TEST) ||
         sizeof(hex) != 2 * ESB_LINK_KEY_LEN + 1) {
-        return -ENOKEY;
+        return -ENOENT;
     }
 
     for (int i = 0; i < ESB_LINK_KEY_LEN; i++) {
@@ -294,7 +294,7 @@ int zmk_split_esb_crypto_seal(uint8_t pipe, const uint8_t *in, size_t len, uint8
     int ret;
 
     if (!ready) {
-        return -ENOKEY;
+        return -ENOENT;
     }
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
