@@ -201,6 +201,93 @@ config ZMK_SPLIT_ESB_KEY_STATE_WATCHDOG_MS
 
 endif # ZMK_SPLIT_ESB_KEY_STATE_SYNC
 
+config ZMK_SPLIT_ESB_ENCRYPTION
+    bool "Encrypt and authenticate the ESB link (AES-128-CCM, replay protected)"
+    default y
+    depends on !SOC_NRF5340_CPUAPP
+    help
+        Without this, everything typed is sent in the clear: anybody nearby
+        with a cheap 2.4 GHz sniffer can read it (passwords!) and inject
+        key presses.
+
+        With it, every payload between the peripherals and the central is
+        encrypted and authenticated with AES-128-CCM under a session key
+        that both sides negotiate from the shared link key
+        (ZMK_SPLIT_ESB_ENCRYPTION_KEY) and fresh random numbers whenever
+        either of them has been reset. Packets carry a counter, old or
+        repeated ones are rejected, also those recorded before a reset.
+        See the README for the details.
+
+        Changes the on-air format: must be identical, with the same key, on
+        the central and all peripherals (flash all of them).
+
+        On by default, and the build fails without a key: firmware that
+        silently sends key strokes in the clear should not come out of an
+        incomplete configuration. Set to n to get the old behavior.
+        Not available for the nRF5340 radio backend.
+
+if ZMK_SPLIT_ESB_ENCRYPTION
+
+config ZMK_SPLIT_ESB_ENCRYPTION_KEY
+    string "Link key: 128 bit as 32 hex digits"
+    default ""
+    help
+        The secret shared by the central and all its peripherals, e.g. the
+        output of `openssl rand -hex 16`. Anybody who knows it can decrypt
+        the link and type on the computer.
+
+        Do NOT put it into a file of a public repository. Keep it in an
+        untracked .conf file (or pass it with
+        -DCONFIG_ZMK_SPLIT_ESB_ENCRYPTION_KEY=\"...\") on the machine that
+        builds the firmware. It ends up in the build directory (.config,
+        autoconf.h) and in the firmware image, so do not publish those either.
+
+config ZMK_SPLIT_ESB_ENCRYPTION_NO_KEY_COMPILE_TEST
+    bool "Build without a link key: firmware that can not communicate"
+    help
+        For compile checks where the key must not be available (public CI).
+        The firmware contains all of the encryption code but no key: it
+        never sends anything over ESB and accepts nothing. It is useless on
+        a keyboard, on purpose - neither an unencrypted link nor one with a
+        publicly known key can come out of such a build.
+        ZMK_SPLIT_ESB_ENCRYPTION_KEY must be empty.
+
+config ZMK_SPLIT_ESB_ENCRYPTION_TAG_LEN
+    int "Length of the authentication tag of a packet (bytes)"
+    default 8
+    range 4 16
+    help
+        4, 6, 8, ... 16. Every forged or altered packet is accepted with a
+        probability of 2^-(8 * length). Each byte costs 8 us on air at 1 Mbps.
+        Must be identical on the central and all peripherals.
+
+config ZMK_SPLIT_ESB_ENCRYPTION_HW_AES
+    bool "Use the AES (ECB) peripheral of the nRF52"
+    default y if SOC_SERIES_NRF52X && !BT
+    depends on SOC_SERIES_NRF52X
+    help
+        About 10 us per AES block instead of about 20 us in software (a key
+        event takes 4 blocks). The peripheral is checked against a test
+        vector at boot; if that fails, or it ever reports an error, the
+        software implementation takes over. Do not use it together with a
+        Bluetooth controller, which owns that peripheral.
+
+config ZMK_SPLIT_ESB_ENCRYPTION_CONFIRM_DELAY_MS
+    int "Delay (ms) of the first key state resync after a key change"
+    default 3
+    help
+        Peripheral config, used with ZMK_SPLIT_ESB_KEY_STATE_SYNC. A central
+        that has been reset has to reject the packets of a peripheral until
+        they have negotiated a new session, and it can only ask for that in
+        the ACK of the packet after the one it rejected. So every key change
+        is followed by a key state resync this many ms later (instead of
+        ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS later): the first key press after
+        a reset of the central then arrives a few ms late instead of getting
+        lost when the key is released quickly. Costs one or two more (short)
+        packets per key stroke. 0 disables it.
+
+endif # ZMK_SPLIT_ESB_ENCRYPTION
+
 config ZMK_SPLIT_ESB_USE_TIMESLOT
     bool "Use MPSL timeslot to schedule radio"
     depends on BLE

@@ -230,6 +230,26 @@ static void key_state_resync_work_cb(struct k_work *work) {
 
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC) */
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+
+// The central has lost our session (it was reset) and has rejected what we
+// sent since - packets the radio had reported as delivered -, or a new
+// session is up (also after a reset of this peripheral). Tell the central
+// what is held right now, so that it catches up on a key press it rejected
+// (or releases what this peripheral held before its own reset).
+// Called on the system workqueue.
+void zmk_split_esb_crypto_resync(void) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+    send_key_state(ZMK_SPLIT_ESB_KEY_STATE_NO_POSITION, 0, CONFIG_ZMK_SPLIT_ESB_RETRY_KEY_POSITION);
+#if CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS > 0
+    key_state_idle_resyncs = CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_IDLE_COUNT;
+    k_work_reschedule(&key_state_resync_work, K_MSEC(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS));
+#endif
+#endif
+}
+
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) */
+
 static int
 split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_event *event) {
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
@@ -241,8 +261,21 @@ split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_ev
                                  event->data.key_position_event.pressed ? 1 : 0,
                                  get_retry_count(event));
 #if CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS > 0
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) && CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_CONFIRM_DELAY_MS > 0
+        // If the central has been reset it rejects this packet - which the
+        // radio still reports as delivered - and can only say so in the ACK
+        // of the *next* packet. So the first resync follows right away
+        // instead of in RESYNC_MS: if a new session is needed, it is there
+        // (and the key state resent, see zmk_split_esb_crypto_resync()) a
+        // few ms after the key went down, not after it has gone up again.
+        // One more resync at the end makes up for this one being early.
+        key_state_idle_resyncs = CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_IDLE_COUNT + 1;
+        k_work_reschedule(&key_state_resync_work,
+                          K_MSEC(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_CONFIRM_DELAY_MS));
+#else
         key_state_idle_resyncs = CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_IDLE_COUNT;
         k_work_schedule(&key_state_resync_work, K_MSEC(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_RESYNC_MS));
+#endif
 #endif
         return ret;
     }
@@ -322,11 +355,19 @@ static int zmk_split_esb_peripheral_init(void) {
     for (int i = 0; i < CONFIG_ESB_PIPE_COUNT; i++) {
         ring_buf_init(&rx_bufs[i], RX_RING_BUF_SIZE, rx_bufs_data[i]);
     }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+    // On failure the link stays closed: nothing is sent, nothing accepted
+    zmk_split_esb_crypto_init();
+#endif
     int ret = zmk_split_esb_init(APP_ESB_MODE_PTX, zmk_split_esb_on_ptx_esb_callback);
     if (ret < 0) {
         LOG_ERR("zmk_split_esb_init failed (ret %d)", ret);
         return ret;
     }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+    // Set up the session with the central now, not at the first key press
+    zmk_split_esb_crypto_request_session();
+#endif
     k_work_submit(&notify_status_work);
     return 0;
 }
@@ -336,9 +377,9 @@ SYS_INIT(zmk_split_esb_peripheral_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY
 static void process_rx_work_cb(struct k_work *work) {
     for (int pipe = 0; pipe < CONFIG_ESB_PIPE_COUNT; pipe++) {
         struct ring_buf *rx_buf = &state.rx_bufs[pipe];
-        while (ring_buf_size_get(rx_buf) > ESB_MSG_EXTRA_SIZE) {
+        while (ZMK_SPLIT_ESB_RX_PENDING(rx_buf)) {
             struct esb_command_envelope env;
-            int item_err = zmk_split_esb_get_item(rx_buf, (uint8_t *)&env,
+            int item_err = zmk_split_esb_get_item(pipe, rx_buf, (uint8_t *)&env,
                                                   sizeof(struct esb_command_envelope));
             switch (item_err) {
             case 0:

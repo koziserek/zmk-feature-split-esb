@@ -200,6 +200,10 @@ static int zmk_split_esb_central_init(void) {
     for (int i = 0; i < CONFIG_ESB_PIPE_COUNT; i++) {
         ring_buf_init(&rx_bufs[i], RX_RING_BUF_SIZE, rx_bufs_data[i]);
     }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+    // On failure the link stays closed: nothing is sent, nothing accepted
+    zmk_split_esb_crypto_init();
+#endif
     int ret = zmk_split_esb_init(APP_ESB_MODE_PRX, zmk_split_esb_on_prx_esb_callback);
     if (ret) {
         LOG_ERR("zmk_split_esb_init failed (err %d)", ret);
@@ -231,6 +235,9 @@ struct key_state_peer {
     uint16_t seq;
     int64_t last_rx;      // any key state packet (liveness, for the watchdog)
     int64_t last_applied; // last packet that passed the seq check
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+    uint32_t session;     // link security session the seq belongs to
+#endif
     uint8_t held[ZMK_SPLIT_ESB_KEY_STATE_BITMAP_LEN];
 };
 
@@ -317,6 +324,18 @@ static void key_state_handle(const struct esb_key_state_envelope *env) {
 
     peer->last_rx = now;
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+    // A new session means the peripheral was reset (its seq starts anywhere)
+    // or we rejected packets of it for a while: whatever comes first in the
+    // new session is its current key state and is applied as such. Within a
+    // session the link layer has already dropped repeated and old packets.
+    uint32_t session = zmk_split_esb_crypto_session_id(ks->source % CONFIG_ESB_PIPE_COUNT);
+    if (peer->session != session) {
+        peer->session = session;
+        peer->seen = false;
+    }
+#endif
+
     // 1. Idempotence. The peripheral sends a packet again (same seq) if it
     //    did not get our ACK, even though the packet itself did arrive.
     if (peer->seen && (uint16_t)(peer->seq - seq) < KEY_STATE_SEQ_WINDOW &&
@@ -388,9 +407,9 @@ union esb_rx_item {
 static void process_rx_work_cb(struct k_work *work) {
     for (int pipe = 0; pipe < CONFIG_ESB_PIPE_COUNT; pipe++) {
         struct ring_buf *rx_buf = &state.rx_bufs[pipe];
-        while (ring_buf_size_get(rx_buf) > ESB_MSG_EXTRA_SIZE) {
+        while (ZMK_SPLIT_ESB_RX_PENDING(rx_buf)) {
             union esb_rx_item item;
-            int item_err = zmk_split_esb_get_item(rx_buf, (uint8_t *)&item, sizeof(item));
+            int item_err = zmk_split_esb_get_item(pipe, rx_buf, (uint8_t *)&item, sizeof(item));
             switch (item_err) {
             case 0:
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)

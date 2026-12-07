@@ -12,3 +12,6 @@ __pycache__
 
 # clangd
 src/.cache/
+
+# host tests
+tests/**/build/

@@ -57,4 +57,20 @@ int zmk_split_esb_set_enable(bool enabled);
 
 int zmk_split_esb_send(app_esb_data_t *tx_packet);
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+/*
+ * Send a ready made frame of the link security layer (handshake), as is.
+ * Peripheral (PTX): sent before anything that is queued; a frame that has not
+ * been sent yet is replaced. zmk_split_esb_crypto_ctrl_tx_done() reports what
+ * became of it. Central (PRX): queued as an ACK payload for `pipe`.
+ */
+int zmk_split_esb_send_ctrl(uint8_t pipe, const uint8_t *data, size_t len);
+
+/* Resume sending what is queued (a session has been established) */
+void zmk_split_esb_kick_tx(void);
+
+/* Drop everything that is queued for TX */
+void zmk_split_esb_purge_tx(void);
+#endif
+
 #endif

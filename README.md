@@ -246,6 +246,82 @@ And, add ESB arbitrary address to `{shield}.overlay` of your central and periphe
 ```
 
 
+## Link encryption
+
+Plain ESB is not encrypted: anybody nearby with a cheap 2.4 GHz sniffer could read
+every key stroke (passwords) and inject key presses. This fork therefore encrypts
+and authenticates everything that is sent between the peripherals and the central,
+`CONFIG_ZMK_SPLIT_ESB_ENCRYPTION` (default `y`).
+
+**The build fails until you provide a key** (or switch encryption off explicitly).
+The central and all peripherals need the same 128 bit key and must be flashed
+together; the on-air format differs from the unencrypted one.
+
+```conf
+# 32 hex digits, e.g. from: openssl rand -hex 16
+CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_KEY="<your key>"
+```
+
+Do **not** put the key into a file of a public repository. Keep it in an untracked
+file on the machine that builds the firmware and pass it on the command line:
+`west build ... -- -DCONFIG_ZMK_SPLIT_ESB_ENCRYPTION_KEY=\"<your key>\"`. The key ends
+up in the build directory (`.config`, `autoconf.h`) and in the firmware image
+(`.uf2`): do not publish those either. GitHub Actions of a public repository can
+not build usable firmware for that reason (logs and artifacts are public, and
+`build-user-config.yml` prints the whole `.config`); for a compile check there set
+`CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_NO_KEY_COMPILE_TEST=y` instead of a key: the
+result contains all the code but no key, never sends or accepts anything, and is
+of no use on a keyboard - on purpose.
+
+| Config | Default | |
+| --- | --- | --- |
+| `CONFIG_ZMK_SPLIT_ESB_ENCRYPTION` | `y` | `n`: unencrypted, as before (not available on nRF5340: no encryption there) |
+| `CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_KEY` | | the shared key, 32 hex digits |
+| `CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_NO_KEY_COMPILE_TEST` | `n` | build without key, firmware can not communicate |
+| `CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_TAG_LEN` | `8` | bytes of authentication tag per packet (4..16, even) |
+| `CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_HW_AES` | `y` on nRF52 without BT | use the AES (ECB) peripheral, self tested at boot, software AES as fallback |
+| `CONFIG_ZMK_SPLIT_ESB_ENCRYPTION_CONFIRM_DELAY_MS` | `3` | peripheral: first key state resync after a key change (see below) |
+
+How it works (details in `src/split/esb/crypto/link.h`):
+
+* **AES-128-CCM** (RFC 3610) per packet: `type (1) | counter (4) | ciphertext | tag (8)`.
+  The magic prefix and the CRC32 of the unencrypted format are not sent, so a key
+  event grows from 20 to 24 bytes on air. A key event costs 4 AES blocks on each
+  side: roughly 40 us with the ECB peripheral, 70 us in software (estimated from
+  the code, not measured).
+* **Sessions.** The link key is never used on packets directly. Whenever a
+  peripheral has no session (after its reset, or when told so by the central) it
+  sends `HELLO(Np)`, the central answers `CHALLENGE(Nc)` (in the ACK payload of
+  the repeated HELLO); both carry a MAC, `Np` / `Nc` are fresh 64 bit random
+  numbers and the session key is derived from both. About 4 ms, automatic.
+* **Replay protection** that survives resets of either side: within a session
+  the counter must increase (repeated and old packets are dropped - this also
+  removes the duplicates of application level retries). Packets recorded in an
+  earlier session never fit a later one, because the central only accepts a
+  session key that contains a random number it has just made up, and the
+  peripheral never reuses a (key, counter) pair because the key also contains its
+  own fresh random number. No counter is stored in flash.
+* **Reset of the central.** It rejects the packets of the old session and answers
+  with an authenticated `NAK`; the peripheral then drops what it has queued,
+  sets up a new session and sends its current key state. As an ACK payload only
+  goes out with the ACK of the *next* packet, a peripheral follows every key
+  change with a key state resync after `CONFIRM_DELAY_MS`, so that a key press
+  right after a reset of the central is only delayed by a few ms.
+* **No session, no data**: while a peripheral has no session, key events wait
+  (and are given up on after the usual number of retries); they are never sent
+  unencrypted. With a missing or wrong key nothing gets through at all.
+
+What it does not protect against: jamming, traffic analysis (an eavesdropper
+still sees *when* keys change and how long packets are, just not which keys),
+somebody who reads the key out of a device or a firmware file (the nRF52840 is
+not read protected), and packets that are held back by a jammer and delivered a
+little later within the same session.
+
+Host tests (no hardware needed): `make -C tests/crypto interop` (AES / CCM test
+vectors, the handshake and session logic against replay, forgery, bit flips,
+wrong key, counter wrap), and a link simulation built from the module sources in
+`tests/sim` (`./build.sh ../../src/split/esb /tmp/sim enc && ./run_all.sh /tmp/sim`).
+
 ## Local Development Setup
 
 Following steps will guide to setup a structure with symbolic linked dictionaries like one below.

@@ -69,8 +69,14 @@ void zmk_split_esb_tx(struct zmk_split_esb_state *state) {
 
         app_esb_data_t tx_data = {
             .pipe = state->tx_pipe,
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+            // Only the payload is sealed and sent (see common.h)
+            .data = buf + sizeof(struct esb_msg_prefix),
+            .len = prefix.payload_size,
+#else
             .data = buf,
             .len = meta_offset,
+#endif
             .msg_id = meta.msg_id,
             .max_retry = meta.max_retry
         };
@@ -99,6 +105,25 @@ void zmk_split_esb_cb(app_esb_event_t *event, struct zmk_split_esb_state *state)
 
             struct ring_buf *rx_buf = &state->rx_bufs[event->pipe];
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+            // Store the frame as it is, with its length in front. It is
+            // authenticated and decrypted in zmk_split_esb_get_item().
+            if (!event->data_length || event->data_length > CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+                break;
+            }
+            if (ring_buf_space_get(rx_buf) < event->data_length + 1) {
+                LOG_WRN("No room to receive (have %d but only space for %d/%d)",
+                        event->data_length + 1, ring_buf_space_get(rx_buf),
+                        ring_buf_capacity_get(rx_buf));
+                break;
+            }
+            uint8_t frame_len = event->data_length;
+            ring_buf_put(rx_buf, &frame_len, 1);
+            ring_buf_put(rx_buf, event->buf, frame_len);
+            if (state->process_rx_callback) {
+                state->process_rx_callback(event->pipe);
+            }
+#else
             if (ring_buf_space_get(rx_buf) < event->data_length) {
                 LOG_WRN("No room to receive (have %d but only space for %d/%d)",
                         event->data_length, ring_buf_space_get(rx_buf), 
@@ -116,6 +141,7 @@ void zmk_split_esb_cb(app_esb_event_t *event, struct zmk_split_esb_state *state)
             if (state->process_rx_callback) {
                 state->process_rx_callback(event->pipe);
             }
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) */
 
             break;
         default:
@@ -124,7 +150,51 @@ void zmk_split_esb_cb(app_esb_event_t *event, struct zmk_split_esb_state *state)
     }
 }
 
-int zmk_split_esb_get_item(struct ring_buf *rx_buf, uint8_t *env, size_t env_size) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+
+int zmk_split_esb_get_item(uint8_t pipe, struct ring_buf *rx_buf, uint8_t *env, size_t env_size) {
+    struct esb_msg_prefix prefix = {.magic_prefix = ZMK_SPLIT_ESB_ENVELOPE_MAGIC_PREFIX};
+
+    if (env_size < sizeof(prefix)) {
+        return -EINVAL;
+    }
+
+    while (!ring_buf_is_empty(rx_buf)) {
+        uint8_t frame[CONFIG_ESB_MAX_PAYLOAD_LENGTH];
+        uint8_t frame_len = 0;
+        size_t payload_len = 0;
+
+        // Length and frame are put in one go by zmk_split_esb_cb() (ESB event
+        // interrupt), so a frame is never there in part.
+        ring_buf_get(rx_buf, &frame_len, 1);
+        if (!frame_len || frame_len > sizeof(frame) ||
+            ring_buf_get(rx_buf, frame, frame_len) != frame_len) {
+            LOG_WRN("RX buffer out of sync, resetting");
+            ring_buf_reset(rx_buf);
+            return -EAGAIN;
+        }
+
+        // Handshake frames are consumed in there; frames that are not
+        // authentic or repeated are dropped.
+        memset(env, 0, env_size);
+        if (zmk_split_esb_crypto_rx(pipe, frame, frame_len, env + sizeof(prefix),
+                                    MIN(env_size - sizeof(prefix), UINT8_MAX),
+                                    &payload_len) != 0) {
+            continue;
+        }
+
+        prefix.payload_size = payload_len;
+        memcpy(env, &prefix, sizeof(prefix));
+        return 0;
+    }
+
+    return -EAGAIN;
+}
+
+#else
+
+int zmk_split_esb_get_item(uint8_t pipe, struct ring_buf *rx_buf, uint8_t *env, size_t env_size) {
+    ARG_UNUSED(pipe);
     // RX buffer only has prefix + postfix
     while (ring_buf_size_get(rx_buf) > (sizeof(struct esb_msg_prefix) 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
@@ -197,3 +267,5 @@ int zmk_split_esb_get_item(struct ring_buf *rx_buf, uint8_t *env, size_t env_siz
 
     return -EAGAIN;
 }
+
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) */

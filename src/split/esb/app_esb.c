@@ -11,6 +11,10 @@
 
 #include <zmk/events/activity_state_changed.h>
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+#include "esb_crypto.h"
+#endif
+
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(app_esb, CONFIG_ZMK_SPLIT_ESB_LOG_LEVEL);
 
@@ -156,6 +160,11 @@ static uint8_t decrement_retry_by_msg_id(uint16_t msg_id) {
 // and the newer one was sent twice.)
 struct tx_item {
     uint16_t msg_id;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+    // Payload is a ready made frame of the link security layer (handshake).
+    // Everything else is plaintext, sealed right before it goes on air.
+    uint8_t raw;
+#endif
     struct esb_payload payload;
 };
 
@@ -167,10 +176,42 @@ K_MSGQ_DEFINE(m_msgq_tx_payloads, sizeof(struct tx_item),
 // or given up on, so a retried packet can never be overtaken by a newer one
 // (a key press must not arrive after its own release).
 // m_current_tx_msg_id != 0 <=> the head of the msgq has been handed to ESB.
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+// PTX only: the counter the packet at the head of the msgq was sealed with,
+// so that app level retries of it go out as the very same frame (which the
+// central drops as a repetition if the first copy did arrive and only its
+// ACK was lost). Cleared whenever the head of the msgq changes.
+static struct esb_link_seal_memo m_head_memo;
+
+#if !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+// PTX only: one frame of the link security handshake. It is sent ahead of the
+// msgq, whose packets have to wait for the session it is about to set up.
+static struct esb_payload m_ctrl_payload;
+static bool m_ctrl_pending;
+// The packet on air is that frame (and not the head of the msgq)
+static bool m_tx_is_ctrl;
+#else
+// PRX only, for an ESB TX FIFO of one payload (CONFIG_ESB_TX_FIFO_SIZE=1):
+// the pipe whose ACK payload occupies it (-1: free), and whether a packet
+// has come in on that pipe since, i.e. whether that payload is on its way
+// with an ACK and waits to be confirmed by the next packet on the pipe.
+static int8_t m_prx_slot_pipe = -1;
+static bool m_prx_slot_attached;
+#endif
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) */
+
+// Remove the head of the msgq
+static void drop_msgq_head(struct tx_item *item) {
+    k_msgq_get(&m_msgq_tx_payloads, item, K_NO_WAIT);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+    memset(&m_head_memo, 0, sizeof(m_head_memo));
+#endif
+}
+
 static void ptx_drop_msgq_head(void) {
     struct tx_item item;
     if (m_current_tx_msg_id) {
-        k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+        drop_msgq_head(&item);
     }
 }
 
@@ -185,10 +226,26 @@ static void event_handler(struct esb_evt const *event) {
     switch (event->evt_id) {
         case ESB_EVENT_TX_SUCCESS:
             // LOG_DBG("TX SUCCESS, tx_attempts: %d", event->tx_attempts);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) && !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+            if (m_mode == APP_ESB_MODE_PTX && m_tx_is_ctrl) {
+                // A handshake frame: the msgq and its retry bookkeeping are
+                // not involved.
+                m_tx_is_ctrl = false;
+                zmk_split_esb_crypto_ctrl_tx_done(true);
+                pull_packet_from_tx_msgq();
+                break;
+            }
+#endif
             // Clear retry entry for the message that succeeded
             if (m_mode == APP_ESB_MODE_PTX) {
                 ptx_drop_msgq_head();
             }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) && IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+            else {
+                // An ACK payload has been delivered and left the ESB TX FIFO
+                m_prx_slot_pipe = -1;
+            }
+#endif
             remove_retry_entry_by_msg_id(m_current_tx_msg_id);
             m_current_tx_msg_id = 0;
             // Forward an event to the application
@@ -198,6 +255,30 @@ static void event_handler(struct esb_evt const *event) {
             break;
         case ESB_EVENT_TX_FAILED:
             // LOG_WRN("TX FAILED, tx_attempts: %d", event->tx_attempts);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) && !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+            if (m_mode == APP_ESB_MODE_PTX && m_tx_is_ctrl) {
+                m_tx_is_ctrl = false;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_RF_CH_HOP)
+                esb_rf_ch_hop();
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_RF_CH_HOP) */
+                esb_flush_tx();
+                // The central did not answer. The packet at the head of the
+                // msgq is what the session is needed for: this counts as a
+                // failed attempt to send it, so that it is given up on after
+                // the same number of tries as with a session (and not kept,
+                // and delivered whenever the central shows up again).
+                struct tx_item head;
+                if (k_msgq_peek(&m_msgq_tx_payloads, &head) == 0 &&
+                    !decrement_retry_by_msg_id(head.msg_id)) {
+                    LOG_WRN("Giving up on msg %d (no session)", head.msg_id);
+                    drop_msgq_head(&head);
+                    remove_retry_entry_by_msg_id(head.msg_id);
+                }
+                zmk_split_esb_crypto_ctrl_tx_done(false);
+                pull_packet_from_tx_msgq();
+                break;
+            }
+#endif
             // Check retry count for failed message
             uint8_t retry_left = decrement_retry_by_msg_id(m_current_tx_msg_id);
             LOG_WRN("Retry left for msg %d: %d", m_current_tx_msg_id, retry_left);
@@ -233,6 +314,12 @@ static void event_handler(struct esb_evt const *event) {
                 //     rx_payload.pid, rx_payload.pipe, rx_payload.length);
                 uint8_t buf[CONFIG_ESB_MAX_PAYLOAD_LENGTH];
                 memcpy(buf, rx_payload.data, rx_payload.length);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) && IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+                if (m_mode == APP_ESB_MODE_PRX && m_prx_slot_pipe == rx_payload.pipe) {
+                    // The ACK of this packet took the queued payload along
+                    m_prx_slot_attached = true;
+                }
+#endif
                 // LOG_DBG("Packet len: %d", rx_payload.length);
                 // LOG_HEXDUMP_INF(buf, rx_payload.length, "rx_payload");
                 m_event.evt_type = APP_ESB_EVT_RX;
@@ -338,7 +425,66 @@ static int esb_initialize(app_esb_mode_t mode) {
 #define ESB_TX_FIFO_REQUE_MAX (CONFIG_ZMK_SPLIT_ESB_PROTO_MSGQ_ITEMS \
                                * CONFIG_ZMK_SPLIT_ESB_PROTO_TX_RETRANSMIT_COUNT)
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+
+// Seal the plaintext packet at the head of the msgq into `sealed`.
+// Returns 0, -ENOTCONN (PTX: no session yet, the packet has to wait) or
+// another error (the packet can not be sent at all).
+static int seal_tx_item(const struct tx_item *item, struct esb_payload *sealed) {
+    size_t sealed_len = 0;
+    int ret = zmk_split_esb_crypto_seal(item->payload.pipe, item->payload.data,
+                                        item->payload.length, sealed->data, sizeof(sealed->data),
+                                        &sealed_len,
+                                        m_mode == APP_ESB_MODE_PTX ? &m_head_memo : NULL);
+    if (ret) {
+        return ret;
+    }
+    sealed->pipe = item->payload.pipe;
+    sealed->noack = item->payload.noack;
+    sealed->length = sealed_len;
+    return 0;
+}
+
+#if !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+// PTX: put the pending handshake frame on air. Returns true if it is.
+static bool ptx_start_ctrl_frame(void) {
+    int ret = esb_write_payload(&m_ctrl_payload);
+    if (ret == -ENOMEM) {
+        // A packet that never got on air is still in the ESB TX FIFO
+        esb_flush_tx();
+        ret = esb_write_payload(&m_ctrl_payload);
+    }
+    if (ret) {
+        LOG_WRN("esb_write_payload of handshake frame failed (%d)", ret);
+        m_ctrl_pending = false;
+        return false;
+    }
+    if (esb_start_tx() < 0) {
+        // Still pending: sent by the next pull
+        esb_flush_tx();
+        return false;
+    }
+    m_ctrl_pending = false;
+    m_tx_is_ctrl = true;
+    return true;
+}
+#endif
+
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) */
+
+static int pull_packet_from_tx_msgq_locked(void);
+
 static int pull_packet_from_tx_msgq(void) {
+    // Called from threads and from the ESB event interrupt. The lock keeps
+    // the "peek, seal, write, start" sequence in one piece; the radio
+    // interrupt itself is a zero latency one and not held up by it.
+    unsigned int key = irq_lock();
+    int ret = pull_packet_from_tx_msgq_locked();
+    irq_unlock(key);
+    return ret;
+}
+
+static int pull_packet_from_tx_msgq_locked(void) {
     int ret = 0;
     int esb_ret;
     struct tx_item item;
@@ -348,17 +494,72 @@ static int pull_packet_from_tx_msgq(void) {
         return -EBUSY;
     }
 
-    if (k_msgq_peek(&m_msgq_tx_payloads, &item) == 0) {
-        ret = esb_write_payload(&item.payload);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) && !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+    if (m_mode == APP_ESB_MODE_PTX && m_ctrl_pending) {
+        ptx_start_ctrl_frame();
+        // Either it is on air now, or there is nothing sensible to send
+        // before it has been.
+        return 0;
+    }
+#endif
+
+    while (k_msgq_peek(&m_msgq_tx_payloads, &item) == 0) {
+        const struct esb_payload *tx_payload = &item.payload;
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+        struct esb_payload sealed;
+        if (!item.raw) {
+            int seal_ret = seal_tx_item(&item, &sealed);
+            if (seal_ret == -ENOTCONN && m_mode == APP_ESB_MODE_PTX) {
+                // No session with the central (yet). The handshake has been
+                // started; zmk_split_esb_kick_tx() resumes sending when it is
+                // done. Until then every failed handshake frame counts as a
+                // failed attempt to send this packet (see ESB_EVENT_TX_FAILED).
+                return 0;
+            } else if (seal_ret) {
+                // PRX: no session with that peripheral; or no key at all
+                LOG_DBG("Dropping packet for pipe %d: can not seal it (%d)",
+                        item.payload.pipe, seal_ret);
+                drop_msgq_head(&item);
+                remove_retry_entry_by_msg_id(item.msg_id);
+                continue;
+            }
+            tx_payload = &sealed;
+        }
+#endif
+
+        ret = esb_write_payload(tx_payload);
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) && IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+        if (ret == -ENOMEM && m_mode == APP_ESB_MODE_PRX && CONFIG_ESB_TX_FIFO_SIZE == 1 &&
+            !(m_prx_slot_pipe == tx_payload->pipe && m_prx_slot_attached)) {
+            // The one slot for ACK payloads is taken: by a payload for a
+            // peripheral that may not send anything for a long time, or by
+            // an older one for the same peripheral that has not gone out.
+            // The handshake needs its answers in the ACK of the very next
+            // packet, so the newer payload takes the slot at once. (The
+            // branch below also evicts the old one, but only writes the new
+            // one on the next RX event - one packet too late.)
+            // Not if the old payload is on its way to the same peripheral:
+            // ESB would then take the new one for the delivered one and drop
+            // it unsent when the next packet comes in.
+            esb_flush_tx();
+            m_prx_slot_pipe = -1;
+            ret = esb_write_payload(tx_payload);
+        }
+#endif
 
         if (ret == -ENOMEM) {
             // LOG_WRN("esb_tx_fifo: queue full %d", que_was_fulled);
             // force dequeue, guarding for phantom PRX.
             que_was_fulled++;
             esb_flush_tx();
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) && IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+            m_prx_slot_pipe = -1;
+#endif
             if (que_was_fulled >= ESB_TX_FIFO_REQUE_MAX) {
                 // dequeue FIFO msg
-                k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+                drop_msgq_head(&item);
                 remove_retry_entry_by_msg_id(item.msg_id);
             }
 
@@ -366,14 +567,14 @@ static int pull_packet_from_tx_msgq(void) {
             LOG_WRN("esb_tx_fifo: tx_payload size too large (%d) > CONFIG_ESB_MAX_PAYLOAD_LENGTH (%d)",
                     item.payload.length, CONFIG_ESB_MAX_PAYLOAD_LENGTH);
             // dequeue FIFO msg
-            k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+            drop_msgq_head(&item);
             remove_retry_entry_by_msg_id(item.msg_id);
 
         } else if (ret) {
             LOG_WRN("esb_write_payload failed (%d)", ret);
             // Nothing was handed to ESB, so no TX event will ever come for this
             // payload: dequeue FIFO msg and forget its retry entry.
-            k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+            drop_msgq_head(&item);
             remove_retry_entry_by_msg_id(item.msg_id);
 
         } else {
@@ -403,11 +604,19 @@ static int pull_packet_from_tx_msgq(void) {
             } else {
                 // PRX: the payload is now owned by ESB as an ACK payload
                 m_current_tx_msg_id = item.msg_id;
-                k_msgq_get(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) && IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+                m_prx_slot_pipe = tx_payload->pipe;
+                m_prx_slot_attached = false;
+#endif
+                drop_msgq_head(&item);
             }
             // LOG_INF("TX evt_msg_id: %d", m_current_tx_msg_id);
             que_was_fulled = 0;
         }
+
+        // One packet per call (the loop only skips packets that were dropped
+        // before they got anywhere)
+        break;
     }
 
     return ret;
@@ -467,6 +676,9 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet) {
     int ret = 0;
     struct tx_item item;
     item.msg_id = tx_packet->msg_id;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+    item.raw = 0;
+#endif
     item.payload.pipe = tx_packet->pipe;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_PROTO_TX_ACK)
     item.payload.noack = false;
@@ -504,6 +716,12 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet) {
             k_msgq_purge(&m_msgq_tx_payloads);
             clear_retry_table();
             m_current_tx_msg_id = 0;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+            memset(&m_head_memo, 0, sizeof(m_head_memo));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+            m_prx_slot_pipe = -1;
+#endif
+#endif
             if (m_active) {
                 esb_flush_tx(); 
             }
@@ -517,6 +735,74 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet) {
     }
     return ret;
 }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION)
+
+int zmk_split_esb_send_ctrl(uint8_t pipe, const uint8_t *data, size_t len) {
+    struct esb_payload *payload;
+    unsigned int key;
+    int ret = 0;
+
+    if (!len || len > CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+        return -EMSGSIZE;
+    }
+
+    key = irq_lock();
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+    // PRX: an ACK payload like any other, but not to be sealed
+    struct tx_item item;
+    item.msg_id = 0;
+    item.raw = 1;
+    payload = &item.payload;
+#else
+    // PTX: replaces a frame that has not been sent yet
+    payload = &m_ctrl_payload;
+#endif
+
+    payload->pipe = pipe;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_PROTO_TX_ACK)
+    payload->noack = false;
+#else
+    payload->noack = true;
+#endif
+    memcpy(payload->data, data, len);
+    payload->length = len;
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+    ret = k_msgq_put(&m_msgq_tx_payloads, &item, K_NO_WAIT);
+#else
+    m_ctrl_pending = true;
+#endif
+
+    irq_unlock(key);
+
+    if (m_active) {
+        pull_packet_from_tx_msgq();
+    }
+    return ret;
+}
+
+void zmk_split_esb_kick_tx(void) {
+    if (m_active) {
+        pull_packet_from_tx_msgq();
+    }
+}
+
+void zmk_split_esb_purge_tx(void) {
+    unsigned int key = irq_lock();
+
+    // Same as when the msgq stays full: a packet that is on air right now
+    // finishes on its own, its result is not attributed to anything.
+    k_msgq_purge(&m_msgq_tx_payloads);
+    clear_retry_table();
+    m_current_tx_msg_id = 0;
+    memset(&m_head_memo, 0, sizeof(m_head_memo));
+
+    irq_unlock(key);
+}
+
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ENCRYPTION) */
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_USE_TIMESLOT)
 static int app_esb_suspend(void) {
